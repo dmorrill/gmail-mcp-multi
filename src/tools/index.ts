@@ -2,6 +2,13 @@ import { Tool, CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
 import { AccountManager } from "../accounts.js";
 import { GmailClient } from "../gmail.js";
 
+function encodeHeader(value: string): string {
+  if (/[^\x00-\x7F]/.test(value)) {
+    return `=?UTF-8?B?${Buffer.from(value).toString("base64")}?=`;
+  }
+  return value;
+}
+
 export const tools: Tool[] = [
   {
     name: "list_accounts",
@@ -236,6 +243,45 @@ export async function handleToolCall(
         return {
           content: [
             { type: "text", text: JSON.stringify(response.data, null, 2) },
+          ],
+        };
+      }
+
+      case "send_email": {
+        const { account, to, subject, body, cc, bcc } = args as {
+          account: string;
+          to: string[];
+          subject: string;
+          body: string;
+          cc?: string[];
+          bcc?: string[];
+        };
+        const client = await gmailClient.getClient(account);
+
+        const lines = [
+          `To: ${to.join(", ")}`,
+          ...(cc && cc.length ? [`Cc: ${cc.join(", ")}`] : []),
+          ...(bcc && bcc.length ? [`Bcc: ${bcc.join(", ")}`] : []),
+          `Subject: ${encodeHeader(subject)}`,
+          "MIME-Version: 1.0",
+          "Content-Type: text/plain; charset=UTF-8",
+          "",
+          body,
+        ];
+        const raw = lines.join("\r\n");
+        const encoded = Buffer.from(raw).toString("base64url");
+
+        const response = await client.users.messages.send({
+          userId: "me",
+          requestBody: { raw: encoded },
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ success: true, messageId: response.data.id }, null, 2),
+            },
           ],
         };
       }
