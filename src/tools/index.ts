@@ -1,6 +1,27 @@
 import { Tool, CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
 import { AccountManager } from "../accounts.js";
 import { GmailClient } from "../gmail.js";
+import fs from "fs";
+import path from "path";
+
+function getMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  const map: Record<string, string> = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".zip": "application/zip",
+  };
+  return map[ext] || "application/octet-stream";
+}
 
 export const tools: Tool[] = [
   {
@@ -102,6 +123,11 @@ export const tools: Tool[] = [
           type: "array",
           items: { type: "string" },
           description: "BCC recipients",
+        },
+        attachments: {
+          type: "array",
+          items: { type: "string" },
+          description: "Absolute file paths to attach (pdf, png, jpg, csv, etc.)",
         },
       },
       required: ["account", "to", "subject", "body"],
@@ -236,6 +262,78 @@ export async function handleToolCall(
         return {
           content: [
             { type: "text", text: JSON.stringify(response.data, null, 2) },
+          ],
+        };
+      }
+
+      case "send_email": {
+        const { account, to, subject, body, cc, bcc, attachments } = args as {
+          account: string;
+          to: string[];
+          subject: string;
+          body: string;
+          cc?: string[];
+          bcc?: string[];
+          attachments?: string[];
+        };
+        const client = await gmailClient.getClient(account);
+
+        const headers = [
+          `To: ${to.join(", ")}`,
+          ...(cc && cc.length ? [`Cc: ${cc.join(", ")}`] : []),
+          ...(bcc && bcc.length ? [`Bcc: ${bcc.join(", ")}`] : []),
+          `Subject: ${subject}`,
+          "MIME-Version: 1.0",
+        ];
+
+        let raw: string;
+        if (attachments && attachments.length > 0) {
+          const boundary = `boundary_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+          const parts: string[] = [
+            ...headers,
+            `Content-Type: multipart/mixed; boundary="${boundary}"`,
+            "",
+            `--${boundary}`,
+            "Content-Type: text/plain; charset=UTF-8",
+            "",
+            body,
+          ];
+          for (const filePath of attachments) {
+            const fileName = path.basename(filePath);
+            const mimeType = getMimeType(filePath);
+            const fileData = fs.readFileSync(filePath).toString("base64");
+            parts.push(
+              `--${boundary}`,
+              `Content-Type: ${mimeType}; name="${fileName}"`,
+              "Content-Transfer-Encoding: base64",
+              `Content-Disposition: attachment; filename="${fileName}"`,
+              "",
+              fileData,
+            );
+          }
+          parts.push(`--${boundary}--`);
+          raw = parts.join("\r\n");
+        } else {
+          raw = [
+            ...headers,
+            "Content-Type: text/plain; charset=UTF-8",
+            "",
+            body,
+          ].join("\r\n");
+        }
+
+        const encoded = Buffer.from(raw).toString("base64url");
+        const response = await client.users.messages.send({
+          userId: "me",
+          requestBody: { raw: encoded },
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ success: true, messageId: response.data.id }, null, 2),
+            },
           ],
         };
       }
