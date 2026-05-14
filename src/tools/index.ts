@@ -1,6 +1,8 @@
 import { Tool, CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
 import { AccountManager } from "../accounts.js";
 import { GmailClient } from "../gmail.js";
+import * as fs from "fs";
+import * as path from "path";
 
 export const tools: Tool[] = [
   {
@@ -149,6 +151,58 @@ export const tools: Tool[] = [
       required: ["account", "messageId"],
     },
   },
+  {
+    name: "get_attachment",
+    description: "Download an email attachment by ID. Use read_email first to find attachment IDs in the message parts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        account: {
+          type: "string",
+          description: "Account alias or email to use",
+        },
+        messageId: {
+          type: "string",
+          description: "The ID of the email message containing the attachment",
+        },
+        attachmentId: {
+          type: "string",
+          description: "The attachment ID (from message part body.attachmentId)",
+        },
+      },
+      required: ["account", "messageId", "attachmentId"],
+    },
+  },
+  {
+    name: "save_attachment",
+    description: "Save an email attachment directly to a file on disk. The filename is taken from the email unless overridden. Use read_email first to find attachment IDs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        account: {
+          type: "string",
+          description: "Account alias or email to use",
+        },
+        messageId: {
+          type: "string",
+          description: "The ID of the email message containing the attachment",
+        },
+        attachmentId: {
+          type: "string",
+          description: "The attachment ID (from message part body.attachmentId)",
+        },
+        directory: {
+          type: "string",
+          description: "Directory path to save the file (e.g., '~/Downloads')",
+        },
+        filename: {
+          type: "string",
+          description: "Optional filename override. If not provided, uses the original filename from the email. Useful for avoiding conflicts.",
+        },
+      },
+      required: ["account", "messageId", "attachmentId", "directory"],
+    },
+  },
 ];
 
 export async function handleToolCall(
@@ -240,6 +294,37 @@ export async function handleToolCall(
         };
       }
 
+      case "send_email": {
+        const { account, to, subject, body, cc, bcc } = args as {
+          account: string;
+          to: string[];
+          subject: string;
+          body: string;
+          cc?: string[];
+          bcc?: string[];
+        };
+        const sendClient = await gmailClient.getClient(account);
+        const headers = [
+          `To: ${to.join(", ")}`,
+          `Subject: ${subject}`,
+          `Content-Type: text/plain; charset=utf-8`,
+        ];
+        if (cc?.length) headers.push(`Cc: ${cc.join(", ")}`);
+        if (bcc?.length) headers.push(`Bcc: ${bcc.join(", ")}`);
+        const raw = Buffer.from(
+          headers.join("\r\n") + "\r\n\r\n" + body
+        ).toString("base64url");
+        const sendResponse = await sendClient.users.messages.send({
+          userId: "me",
+          requestBody: { raw },
+        });
+        return {
+          content: [
+            { type: "text", text: JSON.stringify({ id: sendResponse.data.id, threadId: sendResponse.data.threadId }, null, 2) },
+          ],
+        };
+      }
+
       case "list_labels": {
         const { account } = args as { account: string };
         const client = await gmailClient.getClient(account);
@@ -248,6 +333,104 @@ export async function handleToolCall(
         return {
           content: [
             { type: "text", text: JSON.stringify(response.data.labels, null, 2) },
+          ],
+        };
+      }
+
+      case "get_attachment": {
+        const { account, messageId, attachmentId } = args as {
+          account: string;
+          messageId: string;
+          attachmentId: string;
+        };
+        const attachClient = await gmailClient.getClient(account);
+        const attachResponse = await attachClient.users.messages.attachments.get({
+          userId: "me",
+          messageId,
+          id: attachmentId,
+        });
+        return {
+          content: [
+            { type: "text", text: JSON.stringify({ size: attachResponse.data.size, data: attachResponse.data.data }, null, 2) },
+          ],
+        };
+      }
+
+      case "save_attachment": {
+        const { account, messageId, attachmentId, directory, filename } = args as {
+          account: string;
+          messageId: string;
+          attachmentId: string;
+          directory: string;
+          filename?: string;
+        };
+        const saveClient = await gmailClient.getClient(account);
+
+        // Fetch attachment data first
+        const saveAttachResponse = await saveClient.users.messages.attachments.get({
+          userId: "me",
+          messageId,
+          id: attachmentId,
+        });
+        const buffer = Buffer.from(saveAttachResponse.data.data!, "base64url");
+
+        // Determine filename: use provided or find from message parts by matching size
+        let finalFilename = filename;
+        if (!finalFilename) {
+          const msgResponse = await saveClient.users.messages.get({
+            userId: "me",
+            id: messageId,
+            format: "full",
+          });
+          const attachSize = saveAttachResponse.data.size;
+          const findFilename = (parts: any[]): string | undefined => {
+            for (const part of parts) {
+              if (part.body?.attachmentId && part.filename && part.body.size === attachSize) {
+                return part.filename;
+              }
+              if (part.parts) {
+                const found = findFilename(part.parts);
+                if (found) return found;
+              }
+            }
+            return undefined;
+          };
+          const parts = msgResponse.data.payload?.parts || [];
+          finalFilename = findFilename(parts) || `attachment-${Date.now()}`;
+        }
+
+        // Decode and save
+        const resolvedDir = directory.replace(/^~/, process.env.HOME || "");
+        fs.mkdirSync(resolvedDir, { recursive: true });
+        const filePath = path.join(resolvedDir, finalFilename);
+        fs.writeFileSync(filePath, buffer);
+
+        return {
+          content: [
+            { type: "text", text: JSON.stringify({ path: filePath, size: buffer.length, filename: finalFilename }, null, 2) },
+          ],
+        };
+      }
+
+      case "modify_email": {
+        const { account, messageId, addLabelIds, removeLabelIds } = args as {
+          account: string;
+          messageId: string;
+          addLabelIds?: string[];
+          removeLabelIds?: string[];
+        };
+        const modifyClient = await gmailClient.getClient(account);
+        const modifyResponse = await modifyClient.users.messages.modify({
+          userId: "me",
+          id: messageId,
+          requestBody: {
+            addLabelIds: addLabelIds || [],
+            removeLabelIds: removeLabelIds || [],
+          },
+        });
+        return {
+          content: [
+            { type: "text", text: JSON.stringify({ id: modifyResponse.data.id, labelIds: modifyResponse.data.labelIds }, null, 2) },
           ],
         };
       }
